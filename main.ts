@@ -1,136 +1,189 @@
-// BTC Ledger bot, draft version: single-horizon momentum with an internal
-// replica of the ledger so position sizing follows the real fills.
+// BTC Ledger bot: slow-trend rotation across ETH, SOL and RAY, quoted in BTC.
 //
-// The bot reads one BTC-quoted 15-minute candle per line on stdin and answers
-// exactly one decision line per candle. Orders fill at the next candle's open
-// of the same asset with a 0.3% fee, so the replica below applies pending
-// orders when that asset's next candle arrives, before deciding on it.
+// Why this shape: the score is final BTC times one minus the worst drawdown,
+// and the final window is recorded only after entries close, so the bot is
+// built to survive any regime rather than to fit the practice window. It
+// holds cash unless one asset shows a durable uptrend, buys only the
+// strongest trending asset, and leaves as soon as that trend breaks.
+//
+// Signals, per asset, on closes only (fills and marks use open/close, and
+// high/low are the widest possible ratio, so they carry no extra signal):
+//   trend: close above its 96-candle EMA (24 hours of 15-minute candles)
+//   drive: 48-candle momentum (12 hours) above +1% to enter, below -1% to exit
+// Entry: on an asset's own line, buy 40% of total holdings when that asset is
+// the strongest of the three by drive, is in trend, and no position is open.
+// Exit: sell everything when the held asset closes below its EMA or its
+// drive falls under -1%. One position at a time keeps drawdowns shallow and
+// fee churn low: the practice window produces a handful of trades, not dozens.
+//
+// The bot mirrors the ledger exactly (integer pBTC, fills at the next candle
+// open of the same asset, 0.3% fee) so its sizing decisions use the same
+// equity and free BTC the grader will use. No randomness anywhere: the two
+// graded runs answer identically.
 
 import { createInterface } from "node:readline";
 
-const PBTC = 1000000000000n;
-const FEE_NUM = 9970n;
-const FEE_DEN = 10000n;
-const ASSETS = ["ETH", "SOL", "RAY"];
+const SCALE = 1000000000000n;
+const START = SCALE;
+const KEEP = 9970n; // after the 0.3% fee, per 10000
+const NAMES = ["ETH", "SOL", "RAY"] as const;
+type Asset = (typeof NAMES)[number];
 
-interface PendingOrder {
-  side: "buy" | "sell";
-  spend: bigint; // buy only: pBTC reserved at decision time
-  qty: bigint; // sell only: units of the asset to sell
+const EMA_LEN = 96;
+const DRIVE_LEN = 48;
+const ENTER_DRIVE = 0.01;
+const EXIT_DRIVE = -0.01;
+const ENTRY_PCT = 40;
+
+interface Order {
+  kind: "buy" | "sell";
+  spend: bigint;
+  amount: bigint;
 }
 
-class Replica {
-  btc: bigint = PBTC;
-  qty: Map<string, bigint> = new Map(ASSETS.map((a) => [a, 0n]));
-  lastClose: Map<string, bigint> = new Map();
-  pending: Map<string, PendingOrder[]> = new Map(ASSETS.map((a) => [a, []]));
+class Book {
+  cash: bigint = START;
+  units: Record<Asset, bigint> = { ETH: 0n, SOL: 0n, RAY: 0n };
+  mark: Partial<Record<Asset, bigint>> = {};
+  queue: Record<Asset, Order[]> = { ETH: [], SOL: [], RAY: [] };
 
-  equity(): bigint {
-    let e = this.btc;
-    for (const a of ASSETS) {
-      const q = this.qty.get(a)!;
-      const p = this.lastClose.get(a);
-      if (q > 0n && p !== undefined) e += (q * p) / PBTC;
+  worth(): bigint {
+    let total = this.cash;
+    for (const name of NAMES) {
+      const price = this.mark[name];
+      if (price !== undefined && this.units[name] > 0n) {
+        total += (this.units[name] * price) / SCALE;
+      }
     }
-    return e;
+    return total;
   }
 
-  reservedBuys(): bigint {
-    let s = 0n;
-    for (const a of ASSETS)
-      for (const o of this.pending.get(a)!) if (o.side === "buy") s += o.spend;
-    return s;
+  committed(): bigint {
+    let sum = 0n;
+    for (const name of NAMES) {
+      for ( const order of this.queue[name]) {
+        if (order.kind === "buy") sum += order.spend;
+      }
+    }
+    return sum;
   }
 
-  pendingSellQty(asset: string): bigint {
-    let s = 0n;
-    for (const o of this.pending.get(asset)!) if (o.side === "sell") s += o.qty;
-    return s;
-  }
-
-  // Apply every waiting order of `asset` at this candle's open.
-  fillPending(asset: string, open: bigint): void {
-    const list = this.pending.get(asset)!;
-    for (const o of list) {
-      if (o.side === "buy") {
-        const net = (o.spend * FEE_NUM) / FEE_DEN;
-        const got = (net * PBTC) / open;
+  settle(asset: Asset, open: bigint): void {
+    const due = this.queue[asset];
+    for (const order of due) {
+      if (order.kind === "buy") {
+        const got = ((order.spend * KEEP) / 10000n * SCALE) / open;
         if (got > 0n) {
-          this.btc -= o.spend;
-          this.qty.set(asset, this.qty.get(asset)! + got);
+          this.cash -= order.spend;
+          this.units[asset] += got;
         }
       } else {
-        const held = this.qty.get(asset)!;
-        const q = o.qty < held ? o.qty : held;
-        if (q > 0n) {
-          const gross = (q * open) / PBTC;
-          this.btc += (gross * FEE_NUM) / FEE_DEN;
-          this.qty.set(asset, held - q);
+        const held = this.units[asset];
+        const part = order.amount < held ? order.amount : held;
+        if (part > 0n) {
+          this.cash += ((part * open) / SCALE * KEEP) / 10000n;
+          this.units[asset] = held - part;
         }
       }
     }
-    list.length = 0;
+    due.length = 0;
   }
 
-  placeBuy(asset: string, pct: number): boolean {
-    const spend = (this.equity() * BigInt(pct)) / 100n;
-    if (spend <= 0n) return false;
-    if (spend > this.btc - this.reservedBuys()) return false;
-    this.pending.get(asset)!.push({ side: "buy", spend, qty: 0n });
+  buy(asset: Asset, pct: number): boolean {
+    const spend = (this.worth() * BigInt(pct)) / 100n;
+    if (spend <= 0n || spend > this.cash - this.committed()) return false;
+    this.queue[asset].push({ kind: "buy", spend, amount: 0n });
     return true;
   }
 
-  placeSell(asset: string, pct: number): boolean {
-    const held = this.qty.get(asset)! - this.pendingSellQty(asset);
-    if (held <= 0n) return false;
-    const price = this.lastClose.get(asset)!;
-    const want = (this.equity() * BigInt(pct)) / 100n;
-    let q = (want * PBTC) / price;
-    if (q >= held) q = held;
-    if (q <= 0n) return false;
-    this.pending.get(asset)!.push({ side: "sell", spend: 0n, qty: q });
-    return true;
-  }
-
-  positionValue(asset: string): bigint {
-    const p = this.lastClose.get(asset);
-    if (p === undefined) return 0n;
-    return (this.qty.get(asset)! * p) / PBTC;
-  }
-}
-
-const closes: Map<string, number[]> = new Map(ASSETS.map((a) => [a, []]));
-const ledger = new Replica();
-
-function decide(asset: string): string {
-  const hist = closes.get(asset)!;
-  const hold = JSON.stringify({ action: "hold" });
-  if (hist.length < 14) return hold;
-  const now = hist[hist.length - 1];
-  const ret12 = now / hist[hist.length - 13] - 1;
-  const ret4 = now / hist[hist.length - 5] - 1;
-  const invested = ledger.positionValue(asset) > 0n;
-  if (invested) {
-    if (ret4 < -0.003) {
-      if (ledger.placeSell(asset, 100)) return JSON.stringify({ action: "sell", pct: 100 });
+  sellAll(asset: Asset): boolean {
+    let queued = 0n;
+    for (const order of this.queue[asset]) {
+      if (order.kind === "sell") queued += order.amount;
     }
-    return hold;
+    const free = this.units[asset] - queued;
+    if (free <= 0n) return false;
+    this.queue[asset].push({ kind: "sell", spend: 0n, amount: free });
+    return true;
   }
-  if (ret12 > 0.004 && ret4 > 0) {
-    if (ledger.placeBuy(asset, 30)) return JSON.stringify({ action: "buy", pct: 30 });
+
+  openAsset(): Asset | null {
+    for (const name of NAMES) if (this.units[name] > 0n) return name;
+    return null;
   }
-  return hold;
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  if (line.trim().length === 0) return;
-  const msg = JSON.parse(line);
-  const asset: string = msg.asset;
-  const open = BigInt(msg.open);
-  const close = BigInt(msg.close);
-  ledger.fillPending(asset, open);
-  ledger.lastClose.set(asset, close);
-  closes.get(asset)!.push(Number(close));
-  process.stdout.write(decide(asset) + "\n");
+class Series {
+  closes: number[] = [];
+  ema = 0;
+  seeded = false;
+
+  push(close: number): void {
+    this.closes.push(close);
+    if (!this.seeded && this.closes.length === EMA_LEN) {
+      let s = 0;
+      for (const v of this.closes) s += v;
+      this.ema = s / EMA_LEN;
+      this.seeded = true;
+    } else if (this.seeded) {
+      const k = 2 / (EMA_LEN + 1);
+      this.ema = close * k + this.ema * (1 - k);
+    }
+  }
+
+  drive(): number {
+    const n = this.closes.length;
+    return this.closes[n - 1] / this.closes[n - 1 - DRIVE_LEN] - 1;
+  }
+
+  ready(): boolean {
+    return this.seeded && this.closes.length > DRIVE_LEN;
+  }
+}
+
+const book = new Book();
+const series: Record<Asset, Series> = { ETH: new Series(), SOL: new Series(), RAY: new Series() };
+const HOLD = '{"action":"hold"}';
+
+function answer(asset: Asset): string {
+  const s = series[asset];
+  if (!s.ready()) return HOLD;
+  const close = s.closes[s.closes.length - 1];
+  const drive = s.drive();
+  const held = book.openAsset();
+  if (held !== null) {
+    if (held === asset && (close < s.ema || drive < EXIT_DRIVE)) {
+      if (book.sellAll(asset)) return '{"action":"sell","pct":100}';
+    }
+    return HOLD;
+  }
+  // Flat: this asset may enter only if it leads the table right now. The
+  // table holds every asset's latest drive; assets not yet ready abstain.
+  let leader: Asset | null = null;
+  let best = -Infinity;
+  for (const name of NAMES) {
+    const other = series[name];
+    if (!other.ready()) continue;
+    const d = other.drive();
+    if (d > best) {
+      best = d;
+      leader = name;
+    }
+  }
+  if (leader === asset && close > s.ema && drive > ENTER_DRIVE) {
+    if (book.buy(asset, ENTRY_PCT)) return `{"action":"buy","pct":${ENTRY_PCT}}`;
+  }
+  return HOLD;
+}
+
+const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+input.on("line", (raw) => {
+  const text = raw.trim();
+  if (text === "") return;
+  const candle = JSON.parse(text);
+  const asset = candle.asset as Asset;
+  book.settle(asset, BigInt(candle.open));
+  book.mark[asset] = BigInt(candle.close);
+  series[asset].push(Number(candle.close));
+  process.stdout.write(answer(asset) + "\n");
 });

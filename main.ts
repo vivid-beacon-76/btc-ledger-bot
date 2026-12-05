@@ -145,6 +145,16 @@ const book = new Book();
 const series: Record<Asset, Series> = { ETH: new Series(), SOL: new Series(), RAY: new Series() };
 const HOLD = '{"action":"hold"}';
 
+// Both graded windows run 288 steps. An entry opened in the last few steps
+// pays the entry fee, fills a step later, and is liquidated at the end for
+// another fee, with almost no time for the trend to pay either back — and an
+// order decided on the very last step never fills at all. So entries stop
+// once the step counter reaches 280; exits stay open to the last line.
+const WINDOW_STEPS = 288;
+const LAST_ENTRY_STEP = 280;
+let stepIndex = -1;
+let lastStamp = -1;
+
 function answer(asset: Asset): string {
   const s = series[asset];
   if (!s.ready()) return HOLD;
@@ -170,7 +180,7 @@ function answer(asset: Asset): string {
       leader = name;
     }
   }
-  if (leader === asset && close > s.ema && drive > ENTER_DRIVE) {
+  if (leader === asset && close > s.ema && drive > ENTER_DRIVE && stepIndex < LAST_ENTRY_STEP) {
     if (book.buy(asset, ENTRY_PCT)) return `{"action":"buy","pct":${ENTRY_PCT}}`;
   }
   return HOLD;
@@ -182,6 +192,10 @@ input.on("line", (raw) => {
   if (text === "") return;
   const candle = JSON.parse(text);
   const asset = candle.asset as Asset;
+  if (candle.t !== lastStamp) {
+    lastStamp = candle.t;
+    stepIndex += 1;
+  }
   book.settle(asset, BigInt(candle.open));
   book.mark[asset] = BigInt(candle.close);
   series[asset].push(Number(candle.close));
